@@ -1,0 +1,157 @@
+name: gate-demo
+
+services:
+
+  kafka:
+    image: apache/kafka:4.2.1
+    container_name: kafka
+    ports:
+      - "29092:29092"   # EXTERNAL listener for host clients
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 6
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # --- share groups
+      KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS: classic,consumer,share
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_SHARE_RECORD_LOCK_DURATION_MS: 45000
+      KAFKA_GROUP_SHARE_MAX_RECORD_LOCK_DURATION_MS: 60000
+      KAFKA_GROUP_SHARE_PARTITION_MAX_RECORD_LOCKS: 5000
+      KAFKA_GROUP_SHARE_MAX_GROUPS: 10
+      KAFKA_GROUP_SHARE_DELIVERY_COUNT_LIMIT: 5
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:4.2.1
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./scripts:/scripts:ro
+    environment:
+      BOOTSTRAP: kafka:9092
+      RF: 1
+    entrypoint: ["bash", "/scripts/create-topics.sh"]
+    restart: "no"
+
+  # Redpanda Console - http://localhost:8081
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:latest
+    container_name: redpanda-console
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8080"
+    environment:
+      KAFKA_BROKERS: kafka:9092
+      CONFIG_FILEPATH: ""
+    restart: unless-stopped
+
+  # slow external service. Every call sleeps 400-900 ms and does nothing else.
+  external-service:
+    build: .
+    image: gate-demo:latest
+    container_name: external-service
+    command: ["service"]
+    environment:
+      SERVICE_PORT: 8080
+      SERVICE_MIN_MS: 300
+      SERVICE_MAX_MS: 700
+      SERVICE_BACKLOG: 4096
+      JAVA_OPTS: "-Xms256m -Xmx768m"
+    ports:
+      - "8082:8080"
+    restart: unless-stopped
+
+  # SHARE GROUP worker on the input topic
+  # scale with: docker compose up -d --scale worker=6
+  worker:
+    build: .
+    image: gate-demo:latest
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      external-service:
+        condition: service_started
+    command: ["worker"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      SHARE_GROUP: evaluator-share-group
+      SERVICE_URL: http://external-service:8080/evaluate
+      MAX_POLL_RECORDS: 75
+      MAX_CONCURRENT_CALLS: 25
+      JAVA_OPTS: "-Xms256m -Xmx768m"
+    deploy:
+      replicas: 6
+    restart: unless-stopped
+
+  gate:
+    build: .
+    image: gate-demo:latest
+    container_name: gate
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    command: ["gate"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      APPLICATION_ID: gate-demo-onehop
+      PROCESSING_GUARANTEE: exactly_once_v2
+      SLOT_TIMEOUT_MS: 240000
+      PUNCTUATE_MS: 1000
+      JAVA_OPTS: "-Xms512m -Xmx1g"
+    restart: unless-stopped
+
+  producer:
+    build: .
+    image: gate-demo:latest
+    container_name: producer
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    command: ["producer"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      # 200 msg/s through ONE partition. A blocking process() against a 500 ms call would manage 2 msg/s
+      PRODUCE_RATE: ${PRODUCE_RATE:-200}
+      KEY_COUNT: 200
+      START_DELAY_SECONDS: 20
+    restart: unless-stopped
+
+  # Reads the output topic and fails if any message is out of order
+  verifier:
+    build: .
+    image: gate-demo:latest
+    container_name: verifier
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    command: ["verifier"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      SERVICE_AVG_MS: 500
+    restart: unless-stopped
+
+volumes:
+  kafka-data:
